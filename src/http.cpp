@@ -52,7 +52,11 @@ struct LogWatcher {
     std::string job;
     uint run;
     std::list<std::string> pendingOutput;
-    kj::Own<kj::PromiseFulfiller<bool>> fulfiller;
+    kj::Own<kj::PromiseFulfiller<void>> fulfiller;
+    // whether the end of the log has already been notified. This is kept as
+    // state rather than passed through the fulfiller so that it cannot be lost
+    // if a notification arrives while a previous chunk is still being written
+    bool eot = false;
 };
 
 kj::Maybe<MonitorScope> fromUrl(std::string resource, char* query) {
@@ -131,14 +135,14 @@ kj::Promise<void> Http::cleanupPeers(kj::Timer& timer)
 {
     return timer.afterDelay(15 * kj::SECONDS).then([&]{
         for(EventPeer* p : eventPeers) {
+            // an empty SSE message is a colon followed by two newlines
+            p->pendingOutput.push_back(":\n\n");
             // Even single threaded, if load causes this timeout to be serviced
             // before writeEvents has created a fulfiller, or if an exception
             // caused the destruction of the promise but attach(peer) hasn't yet
             // removed it from the eventPeers list, we will see a null fulfiller
             // here
             if(p->fulfiller) {
-                // an empty SSE message is a colon followed by two newlines
-                p->pendingOutput.push_back(":\n\n");
                 p->fulfiller->fulfill();
             }
         }
@@ -146,37 +150,48 @@ kj::Promise<void> Http::cleanupPeers(kj::Timer& timer)
     }).eagerlyEvaluate(nullptr);
 }
 
+// Writes all currently pending chunks to the stream, returning a promise which
+// resolves when the last chunk has been written
+kj::Promise<void> writePending(std::list<std::string>& pendingOutput, kj::AsyncOutputStream* stream) {
+    kj::Promise<void> p = kj::READY_NOW;
+    std::list<std::string> chunks = kj::mv(pendingOutput);
+    for(std::string& s : chunks) {
+        p = p.then([=,&s]{
+            return stream->write(s.data(), s.size());
+        });
+    }
+    return p.attach(kj::mv(chunks));
+}
+
 kj::Promise<void> writeEvents(EventPeer* peer, kj::AsyncOutputStream* stream) {
+    // Anything queued while the peer had no fulfiller (e.g. events notified
+    // while the initial status message was still being written) or while the
+    // previous batch of output was being written must be flushed before
+    // waiting for the next event
+    if(!peer->pendingOutput.empty()) {
+        return writePending(peer->pendingOutput, stream).then([=]{
+            return writeEvents(peer, stream);
+        });
+    }
     auto paf = kj::newPromiseAndFulfiller<void>();
     peer->fulfiller = kj::mv(paf.fulfiller);
     return paf.promise.then([=]{
-        kj::Promise<void> p = kj::READY_NOW;
-        std::list<std::string> chunks = kj::mv(peer->pendingOutput);
-        for(std::string& s : chunks) {
-            p = p.then([=,&s]{
-                return stream->write(s.data(), s.size());
-            });
-        }
-        return p.attach(kj::mv(chunks)).then([=]{
-            return writeEvents(peer, stream);
-        });
+        return writeEvents(peer, stream);
     });
 }
 
 kj::Promise<void> writeLogChunk(LogWatcher* client, kj::AsyncOutputStream* stream) {
-    auto paf = kj::newPromiseAndFulfiller<bool>();
-    client->fulfiller = kj::mv(paf.fulfiller);
-    return paf.promise.then([=](bool done){
-        kj::Promise<void> p = kj::READY_NOW;
-        std::list<std::string> chunks = kj::mv(client->pendingOutput);
-        for(std::string& s : chunks) {
-            p = p.then([=,&s]{
-                return stream->write(s.data(), s.size());
-            });
-        }
-        return p.attach(kj::mv(chunks)).then([=]{
-            return done ? kj::Promise<void>(kj::READY_NOW) : writeLogChunk(client, stream);
+    if(!client->pendingOutput.empty()) {
+        return writePending(client->pendingOutput, stream).then([=]{
+            return client->eot ? kj::Promise<void>(kj::READY_NOW) : writeLogChunk(client, stream);
         });
+    }
+    if(client->eot)
+        return kj::READY_NOW;
+    auto paf = kj::newPromiseAndFulfiller<void>();
+    client->fulfiller = kj::mv(paf.fulfiller);
+    return paf.promise.then([=]{
+        return writeLogChunk(client, stream);
     });
 }
 
@@ -288,7 +303,12 @@ void Http::notifyEvent(const char *data, std::string job)
     for(EventPeer* c : eventPeers) {
         if(c->scope.wantsStatus(job)) {
             c->pendingOutput.push_back("data: " + std::string(data) + "\n\n");
-            c->fulfiller->fulfill();
+            // The peer may not have reached writeEvents() yet, in which case it
+            // has no fulfiller; writeEvents() will flush pendingOutput as soon
+            // as it is called. Do not dereference the null fulfiller (see #241)
+            if(c->fulfiller) {
+                c->fulfiller->fulfill();
+            }
         }
     }
 }
@@ -298,7 +318,11 @@ void Http::notifyLog(std::string job, uint run, std::string log_chunk, bool eot)
     for(LogWatcher* lw : logWatchers) {
         if(lw->job == job && lw->run == run) {
             lw->pendingOutput.push_back(log_chunk);
-            lw->fulfiller->fulfill(kj::mv(eot));
+            lw->eot = lw->eot || eot;
+            // Same as above: pendingOutput is flushed by writeLogChunk()
+            if(lw->fulfiller) {
+                lw->fulfiller->fulfill();
+            }
         }
     }
 }
