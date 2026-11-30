@@ -19,6 +19,7 @@
 #include <kj/async-unix.h>
 #include "laminar-fixture.h"
 #include "conf.h"
+#include "http.h"
 
 // TODO: consider handling this differently
 kj::AsyncIoContext* LaminarFixture::ioContext;
@@ -197,4 +198,87 @@ TEST_F(LaminarFixture, QueueFront) {
     auto started2 = es->messages().at(4).GetObject();
     EXPECT_STREQ("job_started", started2["type"].GetString());
     EXPECT_STREQ("foo", started2["data"]["name"].GetString());
+}
+
+// An output stream which can hold its first write, simulating an SSE client
+// which has not yet accepted the initial status message
+class BlockedOutputStream final : public kj::AsyncOutputStream {
+public:
+    kj::Promise<void> write(const void* buffer, size_t size) override {
+        written.append(static_cast<const char*>(buffer), size);
+        if(holdFirstWrite) {
+            holdFirstWrite = false;
+            auto paf = kj::newPromiseAndFulfiller<void>();
+            release = kj::mv(paf.fulfiller);
+            return kj::mv(paf.promise);
+        }
+        return kj::READY_NOW;
+    }
+
+    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+        for(auto piece : pieces)
+            written.append(reinterpret_cast<const char*>(piece.begin()), piece.size());
+        return kj::READY_NOW;
+    }
+
+    kj::Promise<void> whenWriteDisconnected() override {
+        return kj::NEVER_DONE;
+    }
+
+    std::string written;
+    bool holdFirstWrite = false;
+    kj::Own<kj::PromiseFulfiller<void>> release;
+};
+
+class FakeResponse final : public kj::HttpService::Response {
+public:
+    kj::Own<kj::AsyncOutputStream> send(uint statusCode, kj::StringPtr statusText,
+            const kj::HttpHeaders& headers, kj::Maybe<uint64_t> expectedBodySize) override {
+        return kj::mv(stream);
+    }
+    kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
+        kj::throwFatalException(KJ_EXCEPTION(FAILED, "not a websocket request"));
+    }
+    kj::Own<BlockedOutputStream> stream = kj::heap<BlockedOutputStream>();
+};
+
+class EmptyRequestStream final : public kj::AsyncInputStream {
+public:
+    kj::Promise<size_t> tryRead(void*, size_t, size_t) override {
+        return size_t(0);
+    }
+};
+
+class HttpTest {
+public:
+    static const kj::HttpHeaderTable& headerTable(Http& http) {
+        return *http.headerTable;
+    }
+};
+
+TEST_F(LaminarFixture, NotifyEventBeforeFulfillerIsCreated) {
+    Http http(*laminar);
+    FakeResponse response;
+    BlockedOutputStream* out = response.stream.get();
+    EmptyRequestStream requestBody;
+    kj::HttpHeaders headers(HttpTest::headerTable(http));
+    headers.add("Accept", "text/event-stream");
+
+    // Hold the initial status message, so that the peer is registered in
+    // Http::eventPeers but writeEvents() has not created a fulfiller for it yet
+    out->holdFirstWrite = true;
+    auto req = static_cast<kj::HttpService&>(http).request(
+        kj::HttpMethod::GET, "/", headers, requestBody, response);
+
+    // Notifying an event in this window used to dereference the null fulfiller
+    http.notifyEvent("{\"type\":\"job_queued\",\"data\":{\"name\":\"foo\"}}", "foo");
+
+    out->release->fulfill();
+    out->release = nullptr;
+    for(int i = 0; i < 100 && out->written.find("job_queued") == std::string::npos; ++i)
+        ioContext->waitScope.poll();
+
+    // the event was buffered and must be delivered once the stream is writable
+    EXPECT_NE(std::string::npos, out->written.find("\"type\":\"status\""));
+    EXPECT_NE(std::string::npos, out->written.find("job_queued"));
 }

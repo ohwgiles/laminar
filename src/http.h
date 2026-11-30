@@ -50,6 +50,10 @@ private:
                                       kj::AsyncInputStream& requestBody, Response& response) override;
     bool parseLogEndpoint(kj::StringPtr url, std::string &name, uint &num);
 
+    // Allows the tests to build request headers with the table this service
+    // parses them against
+    friend class HttpTest;
+
     // With SSE, there is no notification if a client disappears. Also, an idle
     // client must be kept alive if there is no activity in their MonitorScope.
     // Deal with these by sending a periodic keepalive and reaping the client if
