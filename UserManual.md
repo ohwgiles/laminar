@@ -6,7 +6,7 @@ Laminar encourages the use of existing GNU/Linux tools such as `bash` and `cron`
 
 Although the status and progress front-end is very user-friendly, administering a Laminar instance requires writing shell scripts and manually editing configuration files. That being said, there is nothing esoteric here and the tutorial below should be straightforward for anyone with even very basic Linux server administration experience.
 
-Throughout this document, the fixed base path `/var/lib/laminar` is used. This is the default path and can be changed by setting `LAMINAR_HOME` in `/etc/laminar.conf` as desired.
+Throughout this document, the fixed base path `/var/lib/laminar` is used. This is the default path and can be changed by setting `LAMINAR_HOME` in `/etc/laminar.conf` as desired. The included systemd service creates `/var/lib/laminar/cfg` as a symlink to `/etc/laminar`.
 
 ## Terminology
 
