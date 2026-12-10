@@ -70,7 +70,9 @@ Database::~Database() {
 Database::Statement::Statement(sqlite3 *db, const char *query) :
     stmt(nullptr)
 {
-    sqlite3_prepare_v2(db, query, -1, &stmt, nullptr);
+    if(sqlite3_prepare_v2(db, query, -1, &stmt, nullptr) != SQLITE_OK) {
+        LLOG(ERROR, "SQL statement could not be prepared", sqlite3_errmsg(db), query);
+    }
 }
 
 Database::Statement::~Statement() {
@@ -79,7 +81,13 @@ Database::Statement::~Statement() {
 
 
 bool Database::Statement::exec() {
-    return sqlite3_step(stmt) == SQLITE_DONE;
+    if(!stmt) // not prepared, already logged
+        return false;
+    int rc = sqlite3_step(stmt);
+    if(rc != SQLITE_DONE) {
+        LLOG(ERROR, "SQL statement failed", sqlite3_errmsg(sqlite3_db_handle(stmt)), sqlite3_sql(stmt));
+    }
+    return rc == SQLITE_DONE;
 }
 
 void Database::Statement::bindValue(int i, int e) {
