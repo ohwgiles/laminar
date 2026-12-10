@@ -19,6 +19,13 @@
 #include <gtest/gtest.h>
 #include "database.h"
 
+#include <sqlite3.h>
+#include <unistd.h>
+#include <chrono>
+#include <cstdlib>
+#include <string>
+#include <thread>
+
 class DatabaseTest : public ::testing::Test {
 protected:
     DatabaseTest() :
@@ -80,4 +87,52 @@ TEST_F(DatabaseTest, StdevFunc) {
         res = r;
     });
     EXPECT_FLOAT_EQ(19.0700463205171, res);
+}
+
+// A database file that another connection (another process, in production: Litestream) can lock.
+class DatabaseFileTest : public ::testing::Test {
+protected:
+    DatabaseFileTest() {
+        char tmpl[] = "/tmp/laminar-test-db-XXXXXX";
+        int fd = mkstemp(tmpl);
+        close(fd);
+        path = tmpl;
+    }
+    ~DatabaseFileTest() {
+        for(const char* suffix : {"", "-wal", "-shm", "-journal"})
+            unlink((path + suffix).c_str());
+    }
+    std::string path;
+};
+
+TEST_F(DatabaseFileTest, WaitsForALockedDatabase) {
+    Database db(path.c_str());
+    ASSERT_TRUE(db.exec("create table t(x int)"));
+
+    // another connection takes the write lock...
+    sqlite3* other = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_open(path.c_str(), &other));
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(other, "begin immediate", nullptr, nullptr, nullptr));
+    // ...and gives it back after a moment
+    std::thread release([other]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        sqlite3_exec(other, "commit", nullptr, nullptr, nullptr);
+    });
+
+    // without a busy timeout this returned false at once, and the row was lost
+    auto start = std::chrono::steady_clock::now();
+    EXPECT_TRUE(db.exec("insert into t values (1)"));
+    auto waited = std::chrono::steady_clock::now() - start;
+    release.join();
+    sqlite3_close(other);
+
+    EXPECT_GE(waited, std::chrono::milliseconds(200));
+    int rows = 0;
+    db.stmt("select count(*) from t").fetch<int>([&](int n) { rows = n; });
+    EXPECT_EQ(1, rows);
+}
+
+TEST_F(DatabaseFileTest, FailedStatementReturnsFalse) {
+    Database db(path.c_str());
+    EXPECT_FALSE(db.exec("insert into missing_table values (1)"));
 }

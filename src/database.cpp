@@ -17,6 +17,7 @@
 /// along with Laminar.  If not, see <http://www.gnu.org/licenses/>
 ///
 #include "database.h"
+#include "log.h"
 
 #include <sqlite3.h>
 #include <string.h>
@@ -52,6 +53,9 @@ static void stdevFinalize(sqlite3_context *context){
 
 Database::Database(const char *path) {
     sqlite3_open(path, &hdl);
+    // Another process may use the same database (e.g. Litestream replicating it). Wait for its lock
+    // instead of failing at once with SQLITE_BUSY, which exec() would hide from the caller.
+    sqlite3_busy_timeout(hdl, 30000);
     int create_func_flags = SQLITE_UTF8;
 #if SQLITE_VERSION_NUMBER >= 3008003
     create_func_flags |= SQLITE_DETERMINISTIC;
