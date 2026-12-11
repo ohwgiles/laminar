@@ -8,6 +8,8 @@ Documentation=https://laminar.ohwg.net/docs.html
 User=laminar
 EnvironmentFile=-/etc/laminar.conf
 ExecStart=@CMAKE_INSTALL_PREFIX@/sbin/laminard -v
+StateDirectory=laminar laminar/cfg laminar/cfg/jobs laminar/cfg/contexts laminar/cfg/scripts
+StateDirectoryMode=0755
 
 [Install]
 WantedBy=multi-user.target
