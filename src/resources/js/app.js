@@ -11,17 +11,24 @@ String.prototype.hashCode = function() {
   return r;
 };
 
-// Filter to pretty-print the size of artifacts
-Vue.filter('iecFileSize', bytes => {
-  const exp = Math.floor(Math.log(bytes) / Math.log(1024));
-  return (bytes / Math.pow(1024, exp)).toFixed(1) + ' ' +
-    ['B', 'KiB', 'MiB', 'GiB', 'TiB'][exp];
-});
+// Vue 3 removed the instance event API, so use a small module-level event bus
+const eventHandlers = {};
+const emitEvent = (name, payload) => {
+  (eventHandlers[name] || []).forEach(handler => handler(payload));
+};
+const onEvent = (name, handler) => {
+  if(!eventHandlers[name])
+    eventHandlers[name] = [];
+  eventHandlers[name].push(handler);
+};
 
+const navigateTo = path => {
+  history.pushState(null, null, path);
+  emitEvent('navigate');
+};
 
 // Mixin for periodically updating a progress bar
-Vue.mixin({
-  data: () => ({ jobsRunning: [] }),
+const progressMixin = {
   methods: {
     updateProgress(o) {
       if (o.etc) {
@@ -32,7 +39,7 @@ Vue.mixin({
       }
     }
   },
-  beforeDestroy: () => {
+  beforeUnmount() {
     clearInterval(this.updateTimer);
   },
   watch: {
@@ -54,10 +61,10 @@ Vue.mixin({
       }
     }
   }
-});
+};
 
 // Utility methods
-Vue.mixin({
+const utilityMixin = {
   methods: {
     // Get an svg icon given a run result
     runIcon: result =>
@@ -83,6 +90,12 @@ Vue.mixin({
            <animateTransform attributeName="transform" type="rotate" repeatCount="indefinite" dur="2s" values="0 50 50;360 50 50"></animateTransform>
           </circle>
          </svg>`,
+    // Pretty-print the size of artifacts
+    iecFileSize: bytes => {
+      const exp = Math.floor(Math.log(bytes) / Math.log(1024));
+      return (bytes / Math.pow(1024, exp)).toFixed(1) + ' ' +
+        ['B', 'KiB', 'MiB', 'GiB', 'TiB'][exp];
+    },
     // Pretty-print a unix date
     formatDate: unix => {
       // TODO: reimplement when toLocaleDateString() accepts formatting options on most browsers
@@ -107,7 +120,7 @@ Vue.mixin({
         return (end-start) + ' seconds';
     }
   }
-});
+};
 
 // Chart factory
 const Charts = (() => {
@@ -407,13 +420,14 @@ Chart.defaults.plugins.tooltip.animation = false;
 
 // Component for the / endpoint
 const Home = templateId => {
-  const state = {
+  const state = Vue.reactive({
     jobsQueued: [],
+    jobsRunning: [],
     jobsRecent: [],
     resultChanged: [],
     lowPassRates: [],
-  };
-  let chtUtilization, chtBuildsPerDay, chtBuildsPerJob, chtTimePerJob;
+  });
+  let chtUtilization, chtBuildsPerDay, chtBuildsPerJob, chtTimePerJob, chtBuildTimeChanges;
   let completedCounts;
   return {
     template: templateId,
@@ -437,6 +451,9 @@ const Home = templateId => {
           chtBuildTimeChanges = Charts.createRunTimeChangesChart("chartBuildTimeChanges", msg.buildTimeChanges);
         });
       },
+      regressions: function() {
+        return state.resultChanged.filter(job => job.lastFailure > job.lastSuccess);
+      },
       job_queued: function(data) {
         state.jobsQueued.splice(state.jobsQueued.length - data.queueIndex, 0, data);
         this.$forceUpdate();
@@ -448,8 +465,8 @@ const Home = templateId => {
         chtUtilization.executorBusyChanged(true);
       },
       job_completed: function(data) {
-        if(!(job.name in completedCounts))
-          completedCounts[job.name] = 0;
+        if(!(data.name in completedCounts))
+          completedCounts[data.name] = 0;
         for(let i = 0; i < state.jobsRunning.length; ++i) {
           const job = state.jobsRunning[i];
           if (job.name == data.name && job.number == data.number) {
@@ -475,7 +492,7 @@ const Home = templateId => {
             break;
           }
         }
-        completedCounts[job.name]++;
+        completedCounts[data.name]++;
         chtBuildsPerDay.jobCompleted(data.result === 'success')
         chtUtilization.executorBusyChanged(false);
         chtBuildsPerJob.jobCompleted(data.name);
@@ -488,14 +505,15 @@ const Home = templateId => {
 
 // Component for the /jobs and /wallboard endpoints
 const All = templateId => {
-  const state = {
+  const state = Vue.reactive({
     jobs: [],
+    jobsRunning: [],
     search: '',
     groups: {},
     regexps: {},
     group: null,
     ungrouped: []
-  };
+  });
   return {
     template: templateId,
     data: () => state,
@@ -581,7 +599,7 @@ const All = templateId => {
 
 // Component for the /job/:name endpoint
 const Job = templateId => {
-  const state = {
+  const state = Vue.reactive({
     description: '',
     jobsQueued: [],
     jobsRunning: [],
@@ -590,7 +608,7 @@ const Job = templateId => {
     lastFailed: null,
     pages: 0,
     sort: {}
-  };
+  });
   let chtBuildTime = null;
   return {
     template: templateId,
@@ -653,7 +671,7 @@ const Job = templateId => {
         this.query(state.sort)
       },
       query: function(q) {
-        this.$root.$emit('navigate', q);
+        emitEvent('navigate', q);
       }
     }
   };
@@ -664,11 +682,12 @@ const Run = templateId => {
   const utf8decoder = new TextDecoder('utf-8');
   const ansi_up = new AnsiUp;
   ansi_up.use_classes = true;
-  const state = {
+  const state = Vue.reactive({
     job: { artifacts: [], upstream: {} },
+    jobsRunning: [],
     latestNum: null,
     logComplete: false,
-  };
+  });
   // if the page is scrolled to the bottom, the scroll position "sticks"
   // there and follows new log output as it is rendered, like tail -f.
   // Any upward scroll disengages this, scrolling back to the bottom
@@ -764,9 +783,9 @@ const Run = templateId => {
     methods: {
       status: function(data) {
         // Check for the /latest endpoint
-        const params = this._props.route.params;
+        const params = this.route.params;
         if(params.number === 'latest')
-          return this.$router.replace('jobs/' + params.name + '/' + data.latestNum);
+          return navigateTo('jobs/' + params.name + '/' + data.latestNum);
 
         state.number = parseInt(params.number);
         state.jobsRunning = [];
@@ -809,7 +828,7 @@ const Run = templateId => {
   };
 };
 
-Vue.component('RouterLink', {
+const RouterLink = {
   name: 'router-link',
   props: {
     to:  { type: String },
@@ -819,26 +838,25 @@ Vue.component('RouterLink', {
   methods: {
     navigate: function(e) {
       e.preventDefault();
-      history.pushState(null, null, this.to);
-      this.$root.$emit('navigate');
+      navigateTo(this.to);
     }
   }
-});
+};
 
-Vue.component('RouterView', (() => {
+const RouterView = (() => {
   const routes = [
-    { path: /^$/,                   component: Home('#home') },
-    { path: /^jobs$/,               component:  All('#jobs') },
-    { path: /^wallboard$/,          component:  All('#wallboard') },
-    { path: /^jobs\/(?<name>[^\/]+)$/,         component:  Job('#job') },
-    { path: /^jobs\/(?<name>[^\/]+)\/(?<number>\d+)$/, component:  Run('#run') }
+    { path: /^$/,                   component: Vue.markRaw(Home('#home')) },
+    { path: /^jobs$/,               component: Vue.markRaw(All('#jobs')) },
+    { path: /^wallboard$/,          component: Vue.markRaw(All('#wallboard')) },
+    { path: /^jobs\/(?<name>[^\/]+)$/,         component: Vue.markRaw(Job('#job')) },
+    { path: /^jobs\/(?<name>[^\/]+)\/(?<number>\d+)$/, component: Vue.markRaw(Run('#run')) }
   ];
 
   const resolveRoute = path => {
-    for(i in routes) {
+    for(const i in routes) {
       const r = routes[i].path.exec(path);
       if(r)
-        return [routes[i].component, r.groups];
+        return [routes[i].component, r.groups || {}];
     }
   }
 
@@ -863,11 +881,13 @@ Vue.component('RouterView', (() => {
         // Calculate clock offset (used by ProgressUpdater)
         view.$root.clockSkew = msg.time - Math.floor((new Date()).getTime()/1000);
         view.$root.connected = true;
-        [view.currentView, route.params] = resolveRoute(path);
+        const [currentView, params] = resolveRoute(path);
+        view.currentView = currentView;
+        view.route.params = params;
         // the component won't be instantiated until nextTick
         view.$nextTick(() => {
           // component is ready, update it with the data from the eventsource
-          eventSource.comp = view.$children[0];
+          eventSource.comp = view.$refs.currentView;
           // and finally run the component handler
           eventSource.comp[msg.type](msg.data);
         });
@@ -894,38 +914,35 @@ Vue.component('RouterView', (() => {
     }
   };
 
-  let route = {};
-
   return {
     name: 'router-view',
-    template: `<component :is="currentView" :route="route"></component>`,
+    template: `<component :is="currentView" ref="currentView" :route="route"></component>`,
     data: () => ({
       currentView: routes[0].component, // default to home
-      route: route
+      route: { params: {} }
     }),
     created: function() {
-      this.$root.$on('navigate', query => {
+      onEvent('navigate', query => {
         setupEventSource(this, query);
       });
       window.addEventListener('popstate', () => {
-        this.$root.$emit('navigate');
+        emitEvent('navigate');
       });
       // initial navigation
-      this.$root.$emit('navigate');
+      emitEvent('navigate');
     }
   };
-})());
+})();
 
-const LaminarApp = new Vue({
-  el: '#app',
-  data: {
+const app = Vue.createApp({
+  data: () => ({
     title: '', // populated by status message
     version: '',
     clockSkew: 0,
     connected: false,
     notify: 'localStorage' in window && localStorage.getItem('showNotifications') == 1,
     route: { path: '', params: {} }
-  },
+  }),
   computed: {
     supportsNotifications: () =>
       'Notification' in window && Notification.permission !== 'denied'
@@ -944,8 +961,7 @@ const LaminarApp = new Vue({
         });
     },
     navigate: function(path) {
-      history.pushState(null, null, path);
-      this.$emit('navigate');
+      navigateTo(path);
       return false;
     }
   },
@@ -953,3 +969,9 @@ const LaminarApp = new Vue({
     notify: e => localStorage.setItem('showNotifications', e ? 1 : 0)
   }
 });
+
+app.mixin(progressMixin);
+app.mixin(utilityMixin);
+app.component('RouterLink', RouterLink);
+app.component('RouterView', RouterView);
+const LaminarApp = app.mount('#app');
