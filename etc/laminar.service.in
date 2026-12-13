@@ -8,6 +8,10 @@ Documentation=https://laminar.ohwg.net/docs.html
 User=laminar
 EnvironmentFile=-/etc/laminar.conf
 ExecStart=@CMAKE_INSTALL_PREFIX@/sbin/laminard -v
+# If LAMINAR_HOME doesn't exist, create them and set up readonly mounts
+StateDirectory=laminar
+ConfigurationDirectory=laminar::ro laminar/jobs::ro laminar/contexts::ro laminar/scripts::ro
+ExecStartPre=-ln -sn /etc/laminar /var/lib/laminar/cfg
 
 [Install]
 WantedBy=multi-user.target
