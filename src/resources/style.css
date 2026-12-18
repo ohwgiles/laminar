@@ -129,7 +129,7 @@ a.active:hover { text-decoration: none; }
   --ansi-magenta: #ba8baf;
   --ansi-cyan: #86c1b9;
   --ansi-white: #d8d8d8;
-  --ansi-brightblack: #000000;
+  --ansi-brightblack: #585858;
   --ansi-brightred: #fb0120;
   --ansi-brightgreen: #a1c659;
   --ansi-brightyellow: #fda331;
