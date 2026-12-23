@@ -202,6 +202,11 @@ TEST_F(LaminarFixture, RunHistory) {
     ASSERT_EQ(2, home["lowPassRates"].Size());
     EXPECT_STREQ("foo", home["lowPassRates"][0]["name"].GetString());
     EXPECT_NEAR(1.0/3, home["lowPassRates"][0]["passRate"].GetDouble(), 1e-6);
+    ASSERT_EQ(2, home["buildTimeChanges"].Size());
+    EXPECT_STREQ("foo", home["buildTimeChanges"][0]["name"].GetString());
+    ASSERT_EQ(3, home["buildTimeChanges"][0]["numbers"].Size());
+    EXPECT_EQ(3, home["buildTimeChanges"][0]["numbers"][0].GetInt());
+    EXPECT_EQ(3, home["buildTimeChanges"][0]["durations"].Size());
 
     auto jobs = esJobs->messages().front()["data"]["jobs"].GetArray();
     ASSERT_EQ(2, jobs.Size());

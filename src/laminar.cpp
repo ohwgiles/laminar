@@ -29,8 +29,11 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <cstdlib>
+#include <numeric>
 #include <zlib.h>
 
 #define COMPRESS_LOG_MIN_SIZE 1024
@@ -242,6 +245,25 @@ void Laminar::populateArtifacts(Json &j, std::string job, uint num, kj::Path sub
         }
     }
 }
+
+// Durations of the latest runs of a job, for the "Run time changes" chart
+struct RunTimes {
+    std::string name;
+    std::vector<uint> numbers;
+    std::vector<long> durations;
+
+    // Range minus sample standard deviation: highest for jobs with outliers
+    double variation() const {
+        if(durations.size() < 2)
+            return -1; // sort last
+        double mean = std::accumulate(durations.begin(), durations.end(), 0.0) / durations.size();
+        double sumSquares = 0;
+        for(long d : durations)
+            sumSquares += (d - mean) * (d - mean);
+        auto range = std::minmax_element(durations.begin(), durations.end());
+        return *range.second - *range.first - sqrt(sumSquares / (durations.size() - 1));
+    }
+};
 
 std::string Laminar::getStatus(MonitorScope scope) {
     Json j;
@@ -494,18 +516,35 @@ std::string Laminar::getStatus(MonitorScope scope) {
         });
         j.EndArray();
         j.startArray("buildTimeChanges");
-        db->stmt("SELECT name,GROUP_CONCAT(number),GROUP_CONCAT(completedAt-startedAt) FROM builds WHERE number > (SELECT MAX(number)-10 FROM builds b WHERE b.name=builds.name) GROUP BY name ORDER BY (MAX(completedAt-startedAt)-MIN(completedAt-startedAt))-STDEV(completedAt-startedAt) DESC LIMIT 8")
-                .fetch<str,str,str>([&](str name, str numbers, str durations){
+        std::vector<RunTimes> runTimes;
+        db->stmt("SELECT name,number,completedAt-startedAt FROM builds "
+                 "WHERE completedAt IS NOT NULL "
+                 "AND number > (SELECT MAX(number)-10 FROM builds b WHERE b.name=builds.name) "
+                 "ORDER BY name, number DESC")
+                .fetch<str,uint,long>([&](str name, uint number, long duration){
+            if(runTimes.empty() || runTimes.back().name != name)
+                runTimes.push_back({name, {}, {}});
+            runTimes.back().numbers.push_back(number);
+            runTimes.back().durations.push_back(duration);
+        });
+        std::stable_sort(runTimes.begin(), runTimes.end(), [](const RunTimes& a, const RunTimes& b){
+            return a.variation() > b.variation();
+        });
+        if(runTimes.size() > 8)
+            runTimes.resize(8);
+        for(const RunTimes& rt : runTimes) {
             j.StartObject();
-            j.set("name", name);
+            j.set("name", rt.name);
             j.startArray("numbers");
-            j.RawValue(numbers.data(), numbers.length(), rapidjson::Type::kArrayType);
+            for(uint n : rt.numbers)
+                j.Uint(n);
             j.EndArray();
             j.startArray("durations");
-            j.RawValue(durations.data(), durations.length(), rapidjson::Type::kArrayType);
+            for(long d : rt.durations)
+                j.Int64(d);
             j.EndArray();
             j.EndObject();
-        });
+        }
         j.EndArray();
         j.startObject("completedCounts");
         db->stmt("SELECT name, COUNT(*) FROM builds WHERE result IS NOT NULL GROUP BY name")
