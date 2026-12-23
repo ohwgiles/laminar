@@ -176,6 +176,53 @@ TEST_F(LaminarFixture, JobPagesWithoutRuns) {
     EXPECT_EQ(1, data["pages"].GetInt());
 }
 
+TEST_F(LaminarFixture, RunHistory) {
+    // succeeds on the first run only, and logs the previous result
+    defineJob("foo", "echo last=$LAST_RESULT; test $RUN = 1");
+    defineJob("once", "true");
+
+    auto esFirst = eventSource("/jobs/foo");
+    EXPECT_STREQ("last=unknown\n", stripLaminarLogLines(runJob("foo").log).cStr());
+    EXPECT_FALSE(esFirst->messages().at(2)["data"].HasMember("etc"));
+    EXPECT_STREQ("last=success\n", stripLaminarLogLines(runJob("foo").log).cStr());
+    EXPECT_STREQ("last=failed\n", stripLaminarLogLines(runJob("foo").log).cStr());
+    runJob("once");
+
+    auto esHome = eventSource("/");
+    auto esJobs = eventSource("/jobs");
+    auto esJob = eventSource("/jobs/foo");
+    auto esRun = eventSource("/jobs/foo/1");
+    ioContext->waitScope.poll();
+
+    auto home = esHome->messages().front()["data"].GetObject();
+    ASSERT_EQ(1, home["resultChanged"].Size());
+    EXPECT_STREQ("foo", home["resultChanged"][0]["name"].GetString());
+    EXPECT_EQ(1, home["resultChanged"][0]["lastSuccess"].GetInt());
+    EXPECT_EQ(3, home["resultChanged"][0]["lastFailure"].GetInt());
+    ASSERT_EQ(2, home["lowPassRates"].Size());
+    EXPECT_STREQ("foo", home["lowPassRates"][0]["name"].GetString());
+    EXPECT_NEAR(1.0/3, home["lowPassRates"][0]["passRate"].GetDouble(), 1e-6);
+    ASSERT_EQ(2, home["buildTimeChanges"].Size());
+    EXPECT_STREQ("foo", home["buildTimeChanges"][0]["name"].GetString());
+    ASSERT_EQ(3, home["buildTimeChanges"][0]["numbers"].Size());
+    EXPECT_EQ(3, home["buildTimeChanges"][0]["numbers"][0].GetInt());
+    EXPECT_EQ(3, home["buildTimeChanges"][0]["durations"].Size());
+
+    auto jobs = esJobs->messages().front()["data"]["jobs"].GetArray();
+    ASSERT_EQ(2, jobs.Size());
+    EXPECT_STREQ("foo", jobs[0]["name"].GetString());
+    EXPECT_EQ(3, jobs[0]["number"].GetInt());
+    EXPECT_STREQ("failed", jobs[0]["result"].GetString());
+
+    auto recent = esJob->messages().front()["data"]["recent"].GetArray();
+    ASSERT_EQ(3, recent.Size());
+    EXPECT_EQ(3, recent[0]["number"].GetInt());
+
+    auto run = esRun->messages().front()["data"].GetObject();
+    EXPECT_STREQ("success", run["result"].GetString());
+    EXPECT_TRUE(run.HasMember("etc"));
+}
+
 TEST_F(LaminarFixture, QueueFront) {
     setNumExecutors(0);
     defineJob("foo", "true");

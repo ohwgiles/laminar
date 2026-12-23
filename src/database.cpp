@@ -21,46 +21,13 @@
 
 #include <sqlite3.h>
 #include <string.h>
-#include <math.h>
 #include <cstdint>
-
-struct StdevCtx {
-    double mean;
-    double M2;
-    int64_t count;
-};
-
-static void stdevStep(sqlite3_context *ctx, int, sqlite3_value **args)
-{
-    StdevCtx* p = static_cast<StdevCtx*>(sqlite3_aggregate_context(ctx, sizeof(StdevCtx)));
-    // Welford's Online Algorithm
-    if(sqlite3_value_numeric_type(args[0]) != SQLITE_NULL) {
-        p->count++;
-        double val = sqlite3_value_double(args[0]);
-        double delta = val - p->mean;
-        p->mean += delta / p->count;
-        p->M2 += delta * (val - p->mean);
-    }
-}
-
-static void stdevFinalize(sqlite3_context *context){
-    StdevCtx* p = static_cast<StdevCtx*>(sqlite3_aggregate_context(context, 0));
-    if(p && p->count > 1)
-        sqlite3_result_double(context, sqrt(p->M2 / (p->count-1)));
-    else
-        sqlite3_result_null(context);
-}
 
 Database::Database(const char *path) {
     sqlite3_open(path, &hdl);
     // Another process may use the same database (e.g. Litestream replicating it). Wait for its lock
     // instead of failing at once with SQLITE_BUSY, which exec() would hide from the caller.
     sqlite3_busy_timeout(hdl, 30000);
-    int create_func_flags = SQLITE_UTF8;
-#if SQLITE_VERSION_NUMBER >= 3008003
-    create_func_flags |= SQLITE_DETERMINISTIC;
-#endif
-    sqlite3_create_function(hdl, "STDEV", 1, create_func_flags, NULL, NULL, stdevStep, stdevFinalize);
 }
 
 Database::~Database() {

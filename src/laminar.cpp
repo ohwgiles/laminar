@@ -29,8 +29,11 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <cstdlib>
+#include <numeric>
 #include <zlib.h>
 
 #define COMPRESS_LOG_MIN_SIZE 1024
@@ -243,6 +246,25 @@ void Laminar::populateArtifacts(Json &j, std::string job, uint num, kj::Path sub
     }
 }
 
+// Durations of the latest runs of a job, for the "Run time changes" chart
+struct RunTimes {
+    std::string name;
+    std::vector<uint> numbers;
+    std::vector<long> durations;
+
+    // Range minus sample standard deviation: highest for jobs with outliers
+    double variation() const {
+        if(durations.size() < 2)
+            return -1; // sort last
+        double mean = std::accumulate(durations.begin(), durations.end(), 0.0) / durations.size();
+        double sumSquares = 0;
+        for(long d : durations)
+            sumSquares += (d - mean) * (d - mean);
+        auto range = std::minmax_element(durations.begin(), durations.end());
+        return *range.second - *range.first - sqrt(sumSquares / (durations.size() - 1));
+    }
+};
+
 std::string Laminar::getStatus(MonitorScope scope) {
     Json j;
     j.set("type", "status");
@@ -251,10 +273,13 @@ std::string Laminar::getStatus(MonitorScope scope) {
     j.set("time", time(nullptr));
     j.startObject("data");
     if(scope.type == MonitorScope::RUN) {
-        db->stmt("SELECT queuedAt,startedAt,completedAt,result,reason,parentJob,parentBuild,q.lr IS NOT NULL,q.lr FROM builds "
-                 "LEFT JOIN (SELECT name n, MAX(number), completedAt-startedAt lr FROM builds WHERE result IS NOT NULL GROUP BY n) q ON q.n = name "
+        db->stmt("SELECT queuedAt,startedAt,completedAt,result,reason,parentJob,parentBuild,"
+                 "CASE WHEN q.lr IS NULL THEN 0 ELSE 1 END,q.lr FROM builds "
+                 "LEFT JOIN (SELECT completedAt-startedAt AS lr FROM builds "
+                 "WHERE name = ? AND result IS NOT NULL "
+                 "ORDER BY number DESC LIMIT 1) q ON 1=1 "
                  "WHERE name = ? AND number = ?")
-        .bind(scope.job, scope.num)
+        .bind(scope.job, scope.job, scope.num)
         .fetch<time_t, time_t, time_t, int, std::string, std::string, uint, uint, uint>([&](time_t queued, time_t started, time_t completed, int result, std::string reason, std::string parentJob, uint parentBuild, uint lastRuntimeKnown, uint lastRuntime) {
             j.set("queued", queued);
             j.set("started", started);
@@ -290,9 +315,9 @@ std::string Laminar::getStatus(MonitorScope scope) {
             order_by = "number DESC";
         std::string stmt = "SELECT number,startedAt,completedAt,result,reason FROM builds "
                 "WHERE name = ? AND result IS NOT NULL ORDER BY "
-                + order_by + " LIMIT ?,?";
+                + order_by + " LIMIT ? OFFSET ?";
         db->stmt(stmt.c_str())
-        .bind(scope.job, scope.page * runsPerPage, runsPerPage)
+        .bind(scope.job, runsPerPage, scope.page * runsPerPage)
         .fetch<uint,time_t,time_t,int,str>([&](uint build,time_t started,time_t completed,int result,str reason){
             j.StartObject();
             j.set("number", build)
@@ -360,7 +385,8 @@ std::string Laminar::getStatus(MonitorScope scope) {
     } else if(scope.type == MonitorScope::ALL) {
         j.startArray("jobs");
         db->stmt("SELECT name, number, startedAt, completedAt, result, reason "
-                 "FROM builds GROUP BY name HAVING number = MAX(number)")
+                 "FROM builds JOIN (SELECT name AS n, MAX(number) AS latest FROM builds GROUP BY name) q "
+                 "ON q.n = name AND q.latest = number ORDER BY name")
         .fetch<str,uint,time_t,time_t,int,str>([&](str name,uint number, time_t started, time_t completed, int result, str reason){
             j.StartObject();
             j.set("name", name);
@@ -463,7 +489,13 @@ std::string Laminar::getStatus(MonitorScope scope) {
         });
         j.EndObject();
         j.startArray("resultChanged");
-        db->stmt("SELECT b.name,MAX(b.number) as lastSuccess,lastFailure FROM builds AS b JOIN (SELECT name,MAX(number) AS lastFailure FROM builds WHERE result<>? GROUP BY name) AS t ON t.name=b.name WHERE b.result=? GROUP BY b.name ORDER BY lastSuccess>lastFailure, lastFailure-lastSuccess DESC LIMIT 8")
+        db->stmt("SELECT name,lastSuccess,lastFailure FROM "
+                 "(SELECT name,"
+                 "MAX(CASE WHEN result=? THEN number END) AS lastSuccess,"
+                 "MAX(CASE WHEN result<>? THEN number END) AS lastFailure "
+                 "FROM builds GROUP BY name) q "
+                 "WHERE lastSuccess IS NOT NULL AND lastFailure IS NOT NULL "
+                 "ORDER BY lastFailure-lastSuccess DESC LIMIT 8")
                 .bind(int(RunState::SUCCESS), int(RunState::SUCCESS))
                 .fetch<str, uint, uint>([&](str job, uint lastSuccess, uint lastFailure){
             j.StartObject();
@@ -474,7 +506,8 @@ std::string Laminar::getStatus(MonitorScope scope) {
         });
         j.EndArray();
         j.startArray("lowPassRates");
-        db->stmt("SELECT name,CAST(SUM(result==?) AS FLOAT)/COUNT(*) AS passRate FROM builds GROUP BY name ORDER BY passRate ASC LIMIT 8")
+        db->stmt("SELECT name,CAST(SUM(CASE WHEN result=? THEN 1 ELSE 0 END) AS FLOAT)/COUNT(*) AS passRate "
+                 "FROM builds GROUP BY name ORDER BY passRate ASC LIMIT 8")
                 .bind(int(RunState::SUCCESS))
                 .fetch<str, double>([&](str job, double passRate){
             j.StartObject();
@@ -483,18 +516,35 @@ std::string Laminar::getStatus(MonitorScope scope) {
         });
         j.EndArray();
         j.startArray("buildTimeChanges");
-        db->stmt("SELECT name,GROUP_CONCAT(number),GROUP_CONCAT(completedAt-startedAt) FROM builds WHERE number > (SELECT MAX(number)-10 FROM builds b WHERE b.name=builds.name) GROUP BY name ORDER BY (MAX(completedAt-startedAt)-MIN(completedAt-startedAt))-STDEV(completedAt-startedAt) DESC LIMIT 8")
-                .fetch<str,str,str>([&](str name, str numbers, str durations){
+        std::vector<RunTimes> runTimes;
+        db->stmt("SELECT name,number,completedAt-startedAt FROM builds "
+                 "WHERE completedAt IS NOT NULL "
+                 "AND number > (SELECT MAX(number)-10 FROM builds b WHERE b.name=builds.name) "
+                 "ORDER BY name, number DESC")
+                .fetch<str,uint,long>([&](str name, uint number, long duration){
+            if(runTimes.empty() || runTimes.back().name != name)
+                runTimes.push_back({name, {}, {}});
+            runTimes.back().numbers.push_back(number);
+            runTimes.back().durations.push_back(duration);
+        });
+        std::stable_sort(runTimes.begin(), runTimes.end(), [](const RunTimes& a, const RunTimes& b){
+            return a.variation() > b.variation();
+        });
+        if(runTimes.size() > 8)
+            runTimes.resize(8);
+        for(const RunTimes& rt : runTimes) {
             j.StartObject();
-            j.set("name", name);
+            j.set("name", rt.name);
             j.startArray("numbers");
-            j.RawValue(numbers.data(), numbers.length(), rapidjson::Type::kArrayType);
+            for(uint n : rt.numbers)
+                j.Uint(n);
             j.EndArray();
             j.startArray("durations");
-            j.RawValue(durations.data(), durations.length(), rapidjson::Type::kArrayType);
+            for(long d : rt.durations)
+                j.Int64(d);
             j.EndArray();
             j.EndObject();
-        });
+        }
         j.EndArray();
         j.startObject("completedCounts");
         db->stmt("SELECT name, COUNT(*) FROM builds WHERE result IS NOT NULL GROUP BY name")
@@ -679,9 +729,10 @@ bool Laminar::tryStartRun(std::shared_ptr<Run> run, int queueIndex) {
         if(canQueue(*ctx, *run)) {
             RunState lastResult = RunState::UNKNOWN;
 
-            // set the last known result if exists. Runs which haven't started yet should
-            // have completedAt == NULL and thus be at the end of a DESC ordered query
-            db->stmt("SELECT result FROM builds WHERE name = ? ORDER BY completedAt DESC LIMIT 1")
+            // set the last known result if exists
+            db->stmt("SELECT result FROM builds "
+                     "WHERE name = ? AND completedAt IS NOT NULL "
+                     "ORDER BY completedAt DESC LIMIT 1")
              .bind(run->name)
              .fetch<int>([&](int result){
                 lastResult = RunState(result);
@@ -724,7 +775,9 @@ bool Laminar::tryStartRun(std::shared_ptr<Run> run, int queueIndex) {
              .set("started", run->startedAt)
              .set("number", run->build)
              .set("reason", run->reason());
-            db->stmt("SELECT completedAt - startedAt FROM builds WHERE name = ? ORDER BY completedAt DESC LIMIT 1")
+            db->stmt("SELECT completedAt - startedAt FROM builds "
+                     "WHERE name = ? AND completedAt IS NOT NULL "
+                     "ORDER BY completedAt DESC LIMIT 1")
              .bind(run->name)
              .fetch<uint>([&](uint etc){
                 j.set("etc", time(nullptr) + etc);
