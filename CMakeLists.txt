@@ -133,7 +133,7 @@ generate_compressed_bins(${CMAKE_BINARY_DIR} js/vue.min.js
 
 set(LAMINARD_CORE_SOURCES
     src/conf.cpp
-    src/database.cpp
+    src/database-sqlite.cpp
     src/laminar.cpp
     src/leader.cpp
     src/http.cpp

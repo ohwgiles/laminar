@@ -96,34 +96,7 @@ Laminar::Laminar(Server &server, Settings settings) :
 
     numKeepRunDirs = 0;
 
-    db = new Database((homePath/"laminar.sqlite").toString(true).cStr());
-    // Prepare database for first use
-    // TODO: error handling
-    const char *create_table_stmt =
-        "CREATE TABLE IF NOT EXISTS builds("
-        "name TEXT, number INT UNSIGNED, node TEXT, queuedAt INT, "
-        "startedAt INT, completedAt INT, result INT, output TEXT, "
-        "outputLen INT, parentJob TEXT, parentBuild INT, reason TEXT, "
-        "PRIMARY KEY (name, number DESC))";
-    db->exec(create_table_stmt);
-
-    // Migrate from (name, number) primary key to (name, number DESC).
-    // SQLite does not allow to alter primary key of existing table, so
-    // we have to create a new table.
-    db->stmt("SELECT sql LIKE '%, PRIMARY KEY (name, number))' "
-             "FROM sqlite_master WHERE type = 'table' AND name = 'builds'")
-    .fetch<int>([&](int has_old_index) {
-        if (has_old_index) {
-            LLOG(INFO, "Migrating table to the new primary key");
-            db->exec("BEGIN TRANSACTION");
-            db->exec("ALTER TABLE builds RENAME TO builds_old");
-            db->exec(create_table_stmt);
-            db->exec("INSERT INTO builds SELECT * FROM builds_old");
-            db->exec("DROP TABLE builds_old");
-            db->exec("COMMIT");
-        }
-    });
-
+    db = openSqliteDatabase((homePath/"laminar.sqlite").toString(true).cStr());
     db->exec("CREATE INDEX IF NOT EXISTS idx_completion_time ON builds("
              "completedAt DESC)");
 
@@ -557,12 +530,7 @@ std::string Laminar::getStatus(MonitorScope scope) {
     return j.str();
 }
 
-Laminar::~Laminar() noexcept try {
-    delete db;
-} catch (std::exception& e) {
-    LLOG(ERROR, e.what());
-    return;
-}
+Laminar::~Laminar() noexcept { }
 
 bool Laminar::loadConfiguration() {
     if(const char* ndirs = getenv("LAMINAR_KEEP_RUNDIRS"))
