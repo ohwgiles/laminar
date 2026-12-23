@@ -16,6 +16,7 @@
 /// You should have received a copy of the GNU General Public License
 /// along with Laminar.  If not, see <http://www.gnu.org/licenses/>
 ///
+#include <capnp/common.h>
 #include <kj/async-unix.h>
 #include "laminar-fixture.h"
 #include "conf.h"
@@ -221,9 +222,11 @@ public:
         return kj::READY_NOW;
     }
 
+#if CAPNP_VERSION >= 8000 // not part of kj::AsyncOutputStream before 0.8.0
     kj::Promise<void> whenWriteDisconnected() override {
         return kj::NEVER_DONE;
     }
+#endif
 
     std::string written;
     bool holdFirstWrite = false;
