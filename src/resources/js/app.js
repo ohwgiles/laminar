@@ -693,6 +693,14 @@ const Run = templateId => {
       //const reader = res.body.pipeThrough(new TextDecoderStream).getReader();
       const reader = res.body.getReader();
       const target = document.getElementsByTagName('code')[0];
+      if(!target) {
+        // the page was left before the log response arrived. Do not leave the
+        // response body open: it holds one of the browser's limited connections
+        // to the server
+        reader.cancel();
+        abort.abort();
+        return;
+      }
       let logToRender = '';
       let logComplete = false;
       let tid = null;
@@ -761,6 +769,17 @@ const Run = templateId => {
     template: templateId,
     data: () => state,
     props: ['route'],
+    beforeDestroy: function() {
+      // Stop streaming the log when leaving the page. An open response body
+      // occupies one of the browser's limited connections to the server; after
+      // enough back/forward navigation between running builds these abandoned
+      // streams starve new requests, and a run page then stays empty because
+      // its log fetch and event source are queued forever
+      if(this.logstream) {
+        this.logstream.abort();
+        this.logstream = null;
+      }
+    },
     methods: {
       status: function(data) {
         // Check for the /latest endpoint
@@ -843,6 +862,9 @@ Vue.component('RouterView', (() => {
   }
 
   let eventSource = null;
+  // backoff for reconnecting a dropped event source, reset on every good
+  // connection
+  let reconnectInterval = 500;
 
   const setupEventSource = (view, query) => {
     // drop any existing event source
@@ -852,9 +874,15 @@ Vue.component('RouterView', (() => {
     const path = (location.origin+location.pathname).substr(document.head.baseURI.length);
     const search = query ? '?' + Object.entries(query).map(([k,v])=>`${k}=${v}`).join('&') : '';
 
-    eventSource = new EventSource(document.head.baseURI + path + search);
-    eventSource.reconnectInterval = 500;
-    eventSource.onmessage = msg => {
+    // Switch the view immediately instead of waiting for the status message
+    // from the event source: otherwise a slow or failed connection leaves the
+    // previous page (and its log output) on screen under the new URL
+    [view.currentView, route.params] = resolveRoute(path);
+
+    // keep a local reference: the module-level eventSource may already have
+    // been replaced by the time a message or error event is handled
+    const es = eventSource = new EventSource(document.head.baseURI + path + search);
+    es.onmessage = msg => {
       msg = JSON.parse(msg.data);
       if(msg.type === 'status') {
         // Event source is connected. Update static data
@@ -863,34 +891,39 @@ Vue.component('RouterView', (() => {
         // Calculate clock offset (used by ProgressUpdater)
         view.$root.clockSkew = msg.time - Math.floor((new Date()).getTime()/1000);
         view.$root.connected = true;
-        [view.currentView, route.params] = resolveRoute(path);
+        reconnectInterval = 500;
         // the component won't be instantiated until nextTick
         view.$nextTick(() => {
           // component is ready, update it with the data from the eventsource
-          eventSource.comp = view.$children[0];
+          es.comp = view.$children[0];
           // and finally run the component handler
-          eventSource.comp[msg.type](msg.data);
+          if(es.comp)
+            es.comp[msg.type](msg.data);
         });
       } else {
         // at this point, the component must be defined
-        if (!eventSource.comp)
+        if (!es.comp)
           return console.error("Page component was undefined");
         view.$root.connected = true;
         view.$root.showNotify(msg.type, msg.data);
-        if(typeof eventSource.comp[msg.type] === 'function')
-          eventSource.comp[msg.type](msg.data);
+        if(typeof es.comp[msg.type] === 'function')
+          es.comp[msg.type](msg.data);
       }
     }
-    eventSource.onerror = err => {
-      let ri = eventSource.reconnectInterval;
+    es.onerror = err => {
+      // a connection which was already replaced by a navigation does not need
+      // to be re-established
+      if(es !== eventSource)
+        return;
+      const ri = reconnectInterval;
       view.$root.connected = false;
+      es.close();
       setTimeout(() => {
-        setupEventSource(view);
-        if(ri < 7500)
-          ri *= 1.5;
-        eventSource.reconnectInterval = ri
+        if(es !== eventSource)
+          return;
+        reconnectInterval = Math.min(ri * 1.5, 7500);
+        setupEventSource(view, query);
       }, ri);
-      eventSource.close();
     }
   };
 
@@ -909,6 +942,13 @@ Vue.component('RouterView', (() => {
       });
       window.addEventListener('popstate', () => {
         this.$root.$emit('navigate');
+      });
+      // A page restored from the back/forward cache keeps its DOM and script
+      // state but its event source and log stream are gone. Reconnect so that
+      // the view gets a fresh status message and reloads its data
+      window.addEventListener('pageshow', e => {
+        if(e.persisted)
+          this.$root.$emit('navigate');
       });
       // initial navigation
       this.$root.$emit('navigate');
