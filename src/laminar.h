@@ -122,7 +122,7 @@ private:
     std::unordered_map<std::string, std::string> jobGroups;
 
     RunSet activeJobs;
-    Database* db;
+    std::unique_ptr<Database> db;
     Server& srv;
     ContextMap contexts;
     kj::Path homePath;

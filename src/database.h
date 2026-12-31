@@ -18,17 +18,18 @@
 ///
 #pragma once
 
-#include <string>
+#include <concepts>
+#include <cstdint>
 #include <functional>
+#include <memory>
+#include <string>
+#include <type_traits>
 
 // Definition needed for musl
 typedef unsigned int uint;
 typedef unsigned long ulong;
 
-struct sqlite3;
-struct sqlite3_stmt;
-
-// This is a small sqlite wrapper using some clever template action
+// This is a small database wrapper using some clever template action
 // to somewhat reduce verbosity. Usage:
 //   db.stmt("SELECT result WHERE name = ?")
 //     .bind(name)
@@ -38,8 +39,23 @@ struct sqlite3_stmt;
 //      });
 class Database {
 public:
-    Database(const char* path);
-    ~Database();
+    virtual ~Database() = default;
+
+    // The part of a statement that each database has to implement.
+    // Parameters are numbered from 1, and columns are numbered from 0
+    class StatementImpl {
+    public:
+        virtual ~StatementImpl() = default;
+        virtual void bindInt(int i, int64_t value) = 0;
+        // The data may be binary, and must exist until the statement is executed
+        virtual void bindText(int i, const char* data, size_t size) = 0;
+        virtual bool exec() = 0;
+        // Move to the next row, returns false if there are no more rows
+        virtual bool row() = 0;
+        virtual int64_t fetchInt(int col) = 0;
+        virtual double fetchDouble(int col) = 0;
+        virtual std::string fetchText(int col) = 0;
+    };
 
 private:
     // Represents a database statement. Call Database::stmt() to get
@@ -54,19 +70,13 @@ private:
         struct typeindex<0, T, Args...> { typedef T type; };
 
     public:
-        Statement(sqlite3* db, const char* query);
-        Statement(const Statement&) =delete;
-        Statement(Statement&& other) {
-            stmt = other.stmt;
-            other.stmt = nullptr;
-        }
-        ~Statement();
+        Statement(std::unique_ptr<StatementImpl> impl) : impl(std::move(impl)) {}
 
         // Bind several parameters in a single call. They are bound
         // by index in the order passed into this function. Must be
         // passed by reference because arguments may be std::strings,
-        // which must be passed by reference because sqlite requires
-        // the bound string's lifetime to exist until sqlite3_step
+        // which must be passed by reference because the bound string's
+        // lifetime must exist until the statement is executed
         template<typename...Args>
         Statement& bind(const Args&...args) {
             return bindRecursive<Args...>(1, args...);
@@ -80,7 +90,7 @@ private:
         }
         // execute without fetching any parameters. Intended for
         // non-SELECT statements;
-        bool exec();
+        bool exec() { return impl->exec(); }
 
     private:
         // Internal template helper used to unpack arguments into
@@ -100,15 +110,13 @@ private:
             }
             template<int...N>
             void marshal(Statement* st, std::function<void(Args...)> cb, rng<N...>) {
-                while(st->row()) {
+                while(st->impl->row()) {
                     cb(st->fetchColumn<typename typeindex<N, Args...>::type>(N)...);
                 }
             }
         };
         template<typename...Args>
         friend struct FetchMarshaller;
-
-        bool row();
 
         template<typename T, typename...Args>
         Statement& bindRecursive(int i, const T& v, const Args&...args) {
@@ -120,40 +128,34 @@ private:
             return *this;
         }
 
-        // Bind value specializations
-        void bindValue(int i, int e);
-        void bindValue(int i, uint e);
-        void bindValue(int i, long e);
-        void bindValue(int i, unsigned long e);
-        void bindValue(int i, long long e);
-        void bindValue(int i, const char* e);
-        void bindValue(int i, const std::string& e);
+        // Bind value overloads
+        void bindValue(int i, std::integral auto e) { impl->bindInt(i, static_cast<int64_t>(e)); }
+        void bindValue(int i, const std::string& e) { impl->bindText(i, e.data(), e.size()); }
+        void bindValue(int i, const char* e) { impl->bindText(i, e, std::char_traits<char>::length(e)); }
 
-        // Declaration for fetch column interface,
-        // intentionally missing definition
         template<typename T>
-        T fetchColumn(int col);
+        T fetchColumn(int col) {
+            if constexpr(std::is_same_v<T, std::string>)
+                return impl->fetchText(col);
+            else if constexpr(std::is_floating_point_v<T>)
+                return static_cast<T>(impl->fetchDouble(col));
+            else {
+                static_assert(std::is_integral_v<T>);
+                return static_cast<T>(impl->fetchInt(col));
+            }
+        }
 
-        sqlite3_stmt* stmt;
+        std::unique_ptr<StatementImpl> impl;
     };
 
 public:
-    Statement stmt(const char* q) {
-        return Statement(hdl, q);
-    }
+    Statement stmt(const char* q) { return Statement(prepare(q)); }
     // shorthand
-    bool exec(const char* q) { return Statement(hdl, q).exec(); }
-private:
+    bool exec(const char* q) { return stmt(q).exec(); }
 
-    sqlite3* hdl;
+private:
+    virtual std::unique_ptr<StatementImpl> prepare(const char* query) = 0;
 };
 
-// specialization declarations, defined in source file
-template<> std::string Database::Statement::fetchColumn(int col);
-template<> const char* Database::Statement::fetchColumn(int col);
-template<> int Database::Statement::fetchColumn(int col);
-template<> uint Database::Statement::fetchColumn(int col);
-template<> long Database::Statement::fetchColumn(int col);
-template<> ulong Database::Statement::fetchColumn(int col);
-template<> double Database::Statement::fetchColumn(int col);
-
+// Opens the database, and creates or upgrades the builds table if needed
+std::unique_ptr<Database> openSqliteDatabase(const char* path);
